@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -47,9 +48,34 @@ class TestPlanCache(unittest.TestCase):
                 json.dump({"oauthAccount": {"planDisplayName": "Ultra"}}, f)
             with open(cache, "w") as f:  # 版の無い旧形式のキャッシュ
                 f.write(f"{int(os.stat(src).st_mtime)}\tMax 20x")
-            with mock.patch.dict(os.environ, {"HOME": home}), \
+            with mock.patch.object(statusline, "ACCOUNT_JSON", src), \
                  mock.patch.object(statusline, "PLAN_CACHE_PATH", cache):
                 self.assertEqual(statusline.plan_name(), "Ultra")
+
+
+class TestConfigDir(unittest.TestCase):
+    """参照先は読み込み時に決まるので、別プロセスで環境変数を変えて確かめる。"""
+    def _paths(self, ccd):
+        env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CONFIG_DIR"}
+        env["HOME"] = "/home/u"
+        if ccd is not None:
+            env["CLAUDE_CONFIG_DIR"] = ccd
+        code = ("import statusline as s;"
+                "print(s.ACCOUNT_JSON, s.PLAN_CACHE_PATH, s.CODEX_CACHE_PATH, s.EFF_CACHE_DIR)")
+        return subprocess.run([sys.executable, "-c", code], env=env, text=True, check=True,
+                              cwd=os.path.dirname(os.path.abspath(statusline.__file__)),
+                              stdout=subprocess.PIPE).stdout.split()
+
+    def test_未設定や空なら従来の場所(self):
+        want = ["/home/u/.claude.json", "/home/u/.claude/statusline-plan.cache",
+                "/home/u/.claude/statusline-codex.cache", "/home/u/.claude/statusline-eff"]
+        self.assertEqual(self._paths(None), want)
+        self.assertEqual(self._paths(""), want)
+
+    def test_設定したらすべてその中を見る(self):
+        self.assertEqual(self._paths("~/.claude-work"),
+                         ["/home/u/.claude-work/" + n for n in
+                          (".claude.json", "statusline-plan.cache", "statusline-codex.cache", "statusline-eff")])
 
 
 class TestRateLimitSections(unittest.TestCase):
@@ -176,6 +202,39 @@ class TestSessionReadPerOutput(unittest.TestCase):
     def _meta(self):
         with mock.patch.object(statusline, "plan_name", return_value=None):
             return statusline.format_meta(self.data)
+
+    def test_今回は直近のユーザー発言から後だけを数える(self):
+        prompt = lambda text: json.dumps({"type": "user", "message": {"role": "user", "content": text}})
+        tool = json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}})
+        meta = json.dumps({"type": "user", "isMeta": True, "message": {"content": "auto"}})
+        bash_out = json.dumps({"type": "user", "message": {"content": "<bash-stdout>ok</bash-stdout>"}})
+        said_user = json.dumps({"type": "assistant", "message": {"id": "u", "content": [{"type": "text", "text": '"user"'}],
+                                "usage": {"input_tokens": 5000, "output_tokens": 50}}})
+        self._write([prompt("一つ目"), _assistant("a", 900_000, 9000),
+                              prompt("二つ目"), _assistant("b", 100_000, 1000), tool, meta, bash_out,
+                              _assistant("c", 200_000, 2000), said_user])
+        self.assertEqual(statusline.turn_tokens(self.data), (305_000, 3050))
+        self.assertIn("今回 読305.0k·出3.0k", self._meta())
+        # 読み足しでも、新しい発言が来たら0から数え直す。応答が来るまでは出さない
+        self._write([prompt([{"type": "text", "text": "三つ目"}])], mode="a")
+        self.assertIsNone(statusline.turn_tokens(self.data))
+        self._write([_assistant("d", 1_500_000, 400)], mode="a")
+        self.assertEqual(statusline.turn_tokens(self.data), (1_500_000, 400))
+        self.assertIn("今回 読1.5M·出400", self._meta())
+        # セッション全体の値は今回の区切りに影響されない
+        self.assertEqual(statusline.session_read_per_output(self.data), 2_705_000 / 12_450)
+
+    def test_発言ではない行では今回を0に戻さない(self):
+        user = lambda c: json.dumps({"type": "user", "message": {"content": c}})
+        self._write([user("依頼"), _assistant("a", 100_000, 1000)])
+        for c in ("<bash-input>ls</bash-input>", "<task-notification>\n<task-id>x</task-id>",
+                  "[Request interrupted by user]", [{"type": "text", "text": "[Request interrupted by user]"}]):
+            self._write([user(c)], mode="a")
+            self.assertEqual(statusline.turn_tokens(self.data), (100_000, 1000), c)
+
+    def test_トークン数の桁の切り替え(self):
+        self.assertEqual([statusline._fmt_tokens(n) for n in (999, 1_000, 999_949, 999_950, 1_230_000)],
+                         ["999", "1.0k", "999.9k", "1.0M", "1.2M"])
 
     def test_サブエージェントが無ければサブ込みは出さない(self):
         self._write([_assistant("a", 640_000, 2000)])

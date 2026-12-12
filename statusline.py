@@ -7,13 +7,14 @@ Claude Code statusLine スクリプト
   - 5h枠 / 週枠: レート制限の消費率（カラー付きバー）と「→リセット時刻」
   - サブスクプラン名 / 現在のモデル名
     / 文脈: コンテキスト窓の使用率（/以降は autocompact 発火ライン）
+    / 今回: 直近の発言から後の返答で使ったトークン（読＝読み直した入力側の合計、出＝出力）
     / 入/出: 出力1トークンあたりに読んだ入力側トークン（300以上で「区切りどき」、500以上で「新セッション推奨」）
       サブエージェントを使ったセッションでは、その分も足した値を「(サブ込みN)」で並べる
     / 累計: セッションの API 料金換算参考コスト
     / ⚒N: 実行中のサブエージェント数（動いている時のみ表示）
 
 表示例:
-  ~/my-project │ 5h枠 ▓▓▓░░░░░ 42% → 16:00 │ 週枠 ▓▓▓▓▓▓▓░ 86% → 7/10 │ Max 20x · Opus 4.7 · 文脈 38/60% · 入/出 320 区切りどき · 累計$1.24
+  ~/my-project │ 5h枠 ▓▓▓░░░░░ 42% → 16:00 │ 週枠 ▓▓▓▓▓▓▓░ 86% → 7/10 │ Max 20x · Opus 4.7 · 文脈 38/60% · 今回 読2.1M·出7.5k · 入/出 320 区切りどき · 累計$1.24
 
 Claude Code は statusLine コマンドの stdin に毎回 JSON を渡す。本スクリプトが参照する主なフィールド:
   {
@@ -29,7 +30,8 @@ Claude Code は statusLine コマンドの stdin に毎回 JSON を渡す。本�
 フィールドは存在しない・型が違うことがある前提で扱い、取れない項目は区画ごと
 省略して必ず1行だけ出力する（context_window が無い旧バージョンでは transcript
 走査による推定にフォールバック）。サブスクプラン名だけは stdin に来ないため
-~/.claude.json の oauthAccount から読む。
+~/.claude.json の oauthAccount から読む。環境変数 CLAUDE_CONFIG_DIR を設定していれば、
+~/.claude.json と ~/.claude/ の代わりにそのフォルダの中を見る。
 """
 
 # macOS 標準の python3（3.9）でも def 時に型注釈が評価されて落ちないようにする
@@ -62,7 +64,14 @@ CONTEXT_SCAN_MAX_BYTES = 2_000_000  # context_window が無い旧版向けフォ
 
 # ~/.claude.json は履歴等で数MBになりうるため、毎レンダリング（数百ms間隔）の
 # 全パースを避けて「元ファイルの mtime + 解析結果」を小さなキャッシュに残す
-PLAN_CACHE_PATH = os.path.expanduser("~/.claude/statusline-plan.cache")
+# 設定ディレクトリ。CLAUDE_CONFIG_DIR で別アカウント用の設定（例: ~/.claude-work）を使っている
+# セッションでも、そのアカウントのプラン名・autocompact 閾値を読むため。未設定なら ~/.claude
+_CCD = os.environ.get("CLAUDE_CONFIG_DIR")
+CONFIG_DIR = os.path.abspath(os.path.expanduser(_CCD)) if _CCD else os.path.expanduser("~/.claude")
+# アカウント情報: 既定は ~/.claude.json（設定ディレクトリの外）、CLAUDE_CONFIG_DIR 指定時はその中
+ACCOUNT_JSON = (os.path.join(CONFIG_DIR, ".claude.json") if _CCD
+                else os.path.expanduser("~/.claude.json"))
+PLAN_CACHE_PATH = os.path.join(CONFIG_DIR, "statusline-plan.cache")
 
 # codex（OpenAI の CLI）の枠。Claude の枠は Claude Code が stdin の JSON で渡して
 # くれるが、codex は別サービスの別プロセスなので誰も渡してくれない。
@@ -70,7 +79,7 @@ PLAN_CACHE_PATH = os.path.expanduser("~/.claude/statusline-plan.cache")
 # statusLine は短い間隔で繰り返し呼ばれるため、結果を短時間キャッシュし、
 # 探索も mtime の新しい数本に限る。codex を使っていなければ区画ごと出さない。
 CODEX_SESSIONS = os.path.expanduser("~/.codex/sessions")
-CODEX_CACHE_PATH = os.path.expanduser("~/.claude/statusline-codex.cache")
+CODEX_CACHE_PATH = os.path.join(CONFIG_DIR, "statusline-codex.cache")
 CODEX_CACHE_TTL = 120   # 秒。枠は分単位でしか動かないので、これで十分新しい。
 CODEX_SCAN_FILES = 10   # mtime の新しい順に見るファイル数
 
@@ -341,13 +350,13 @@ def autocompact_pct() -> float | None:
 
     Claude Code は閾値を statusLine の stdin に渡さないため、環境変数
     CLAUDE_AUTOCOMPACT_PCT_OVERRIDE（settings.json の env で設定していれば
-    子プロセスにも渡る）を見て、無ければ ~/.claude/settings.json を直接読む。
+    子プロセスにも渡る）を見て、無ければ CONFIG_DIR の settings.json を直接読む。
     どちらにも無い・型が不正なら None（デフォルト閾値運用とみなし併記しない）。
     """
     val: object = os.environ.get("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE")
     if not val:
         try:
-            with open(os.path.expanduser("~/.claude/settings.json")) as f:
+            with open(os.path.join(CONFIG_DIR, "settings.json")) as f:
                 cfg = json.load(f)
         except (OSError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
             return None
@@ -395,14 +404,15 @@ def parse_plan(path: str) -> str | None:
 
 def plan_name() -> str | None:
     """
-    サブスクプラン表示名を返す。~/.claude.json は大きくなりうるため、
+    サブスクプラン表示名を返す。ACCOUNT_JSON は大きくなりうるため、
     mtime が変わらない間は PLAN_CACHE_PATH（"mtime\\tプラン名" の1行）を使い、
     毎レンダリングの全パースを避ける。キャッシュ I/O の失敗は無視して直読み。
     """
-    src = os.path.expanduser("~/.claude.json")
+    src = ACCOUNT_JSON
     try:
         # 先頭の版は parse_plan の解釈を変えたら上げる（mtime が同じ旧キャッシュを捨てるため）
-        src_mtime = f"v2:{int(os.stat(src).st_mtime)}"
+        # 参照元のパスもキーに含める（別アカウントの .claude.json と mtime が偶然一致しても取り違えない）
+        src_mtime = f"v2:{src}:{int(os.stat(src).st_mtime)}"
     except OSError:
         return None
     try:
@@ -461,7 +471,7 @@ def active_agents(data: dict) -> int:
 #
 # 速度の制約: statusLine は5秒ごとに呼ばれ、transcript は 10MB を超える。
 # 読んだ位置（バイト）と途中の合計をセッションごとにキャッシュし、増えた分だけ読む。
-EFF_CACHE_DIR = os.path.expanduser("~/.claude/statusline-eff")
+EFF_CACHE_DIR = os.path.join(CONFIG_DIR, "statusline-eff")
 
 
 def _env_threshold(name: str, default: float) -> float:
@@ -480,13 +490,38 @@ EFF_KEEP_IDS = 200      # 重複除去用に覚えておく直近の message.id 
 
 
 def _eff_new() -> dict:
-    return {"offset": 0, "ctx": 0, "out": 0, "ids": []}
+    # tctx / tout は「今回の返答」（直近のユーザー発言から後）の合計。発言が来るたびに0に戻す
+    return {"offset": 0, "ctx": 0, "out": 0, "ids": [], "tctx": 0, "tout": 0}
+
+
+# type が user の行のうち、発言ではないもの（! コマンドの入力と出力・スラッシュコマンドの出力・
+# バックグラウンド作業の完了通知・中断の印）。ここで0に戻すと、返答の途中の分が消えてしまう
+_NOT_PROMPT_PREFIX = ("<bash-input>", "<bash-stdout>", "<bash-stderr>",
+                      "<local-command-stdout>", "<local-command-stderr>",
+                      "<task-notification>", "[Request interrupted")
+
+
+def _is_prompt(r: dict) -> bool:
+    """transcript の1行が、ユーザー本人の発言か（ツールの結果・自動で差し込まれた行・要約は除く）。"""
+    if r.get("type") != "user" or r.get("isMeta") or r.get("isCompactSummary"):
+        return False
+    msg = r.get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return not content.lstrip().startswith(_NOT_PROMPT_PREFIX)
+    if isinstance(content, list):
+        items = [i for i in content if isinstance(i, dict)]
+        if any(i.get("type") == "tool_result" for i in items):
+            return False
+        text = next((i["text"] for i in items if isinstance(i.get("text"), str)), "")
+        return not text.lstrip().startswith(_NOT_PROMPT_PREFIX)
+    return False
 
 
 def _eff_valid(got: object) -> bool:
     """キャッシュに入っていた1ファイル分の状態が使える形か（型や範囲が違えば捨てて数え直す）。"""
     return (isinstance(got, dict)
-            and all(type(got.get(k)) is int and got[k] >= 0 for k in ("offset", "ctx", "out"))
+            and all(type(got.get(k)) is int and got[k] >= 0 for k in ("offset", "ctx", "out", "tctx", "tout"))
             and isinstance(got.get("ids"), list)
             and all(isinstance(i, str) for i in got["ids"]))
 
@@ -504,7 +539,7 @@ def _eff_advance(path: str, st: dict) -> tuple[dict, bool]:
         return st, changed
     ids = list(st["ids"])
     seen = set(ids)
-    ctx, out = st["ctx"], st["out"]
+    ctx, out, tctx, tout = st["ctx"], st["out"], st["tctx"], st["tout"]
     with open(path, "rb") as fh:
         fh.seek(st["offset"])
         chunk = fh.read()
@@ -512,13 +547,19 @@ def _eff_advance(path: str, st: dict) -> tuple[dict, bool]:
     if not end:
         return st, changed
     for raw in chunk[:end].splitlines():
-        if b'"assistant"' not in raw or b'"usage"' not in raw:
+        # ユーザー発言の行で「今回」を0に戻す（ツールの結果は大きいので json を解かずに外す）。
+        # 応答の本文に "user" が入っていることもあるので、解いた結果が応答なら下の集計へ進める
+        maybe_prompt = b'"user"' in raw and b'"tool_result"' not in raw
+        if not maybe_prompt and (b'"assistant"' not in raw or b'"usage"' not in raw):
             continue
         try:
             r = json.loads(raw)
         except ValueError:
             continue
         if not isinstance(r, dict):
+            continue
+        if maybe_prompt and _is_prompt(r):
+            tctx, tout = 0, 0
             continue
         msg = r.get("message")
         if r.get("type") != "assistant" or not isinstance(msg, dict):
@@ -532,11 +573,13 @@ def _eff_advance(path: str, st: dict) -> tuple[dict, bool]:
                 continue
             seen.add(mid)
             ids.append(mid)
-        ctx += sum(v for v in (u.get("input_tokens"), u.get("cache_creation_input_tokens"),
-                               u.get("cache_read_input_tokens")) if isinstance(v, int))
+        c = sum(v for v in (u.get("input_tokens"), u.get("cache_creation_input_tokens"),
+                            u.get("cache_read_input_tokens")) if isinstance(v, int))
         o = u.get("output_tokens")
-        out += o if isinstance(o, int) else 0
-    return {"offset": st["offset"] + end, "ctx": ctx, "out": out, "ids": ids[-EFF_KEEP_IDS:]}, True
+        o = o if isinstance(o, int) else 0
+        ctx, out, tctx, tout = ctx + c, out + o, tctx + c, tout + o
+    return {"offset": st["offset"] + end, "ctx": ctx, "out": out, "ids": ids[-EFF_KEEP_IDS:],
+            "tctx": tctx, "tout": tout}, True
 
 
 def _eff_load(cache: str) -> object:
@@ -567,7 +610,7 @@ def _eff_main(data: dict) -> dict | None:
         return None
     cache = os.path.join(EFF_CACHE_DIR, _eff_key(tp) + ".json")
     got = _eff_load(cache)
-    st = {k: got[k] for k in ("offset", "ctx", "out", "ids")} if _eff_valid(got) else _eff_new()
+    st = {k: got[k] for k in ("offset", "ctx", "out", "ids", "tctx", "tout")} if _eff_valid(got) else _eff_new()
     try:
         st, changed = _eff_advance(tp, st)
         if changed:
@@ -575,6 +618,27 @@ def _eff_main(data: dict) -> dict | None:
     except OSError:
         return None
     return st
+
+
+def _fmt_tokens(n: int) -> str:
+    """トークン数を短く（8,400 → 8.4k、1,230,000 → 1.2M）。"""
+    if n >= 999_950:   # 丸めると 1000.0k になる値から M に切り替える
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def turn_tokens(data: dict) -> tuple[int, int] | None:
+    """
+    今回の返答（直近のユーザー発言から後）で使ったトークンを（読んだ入力側, 出力）で返す。
+    メインの会話だけ（サブエージェントの分は入らない）。まだ1件も応答が無ければ None。
+    読んだ入力側は応答ごとに文脈を丸ごと読み直した合計なので、ツールを多く呼んだ返答ほど大きくなる。
+    """
+    st = _eff_main(data)
+    if st is None or (st["tctx"] == 0 and st["tout"] == 0):
+        return None
+    return st["tctx"], st["tout"]
 
 
 def session_read_per_output(data: dict) -> float | None:
@@ -636,7 +700,7 @@ def session_combined_per_output(data: dict) -> float | None:
 
 def format_meta(data: dict) -> str | None:
     """
-    右側の付加情報「プラン · モデル名 · 文脈 NN/60% · 入/出 NNN · 累計$x.xx」を組み立てる。
+    右側の付加情報「プラン · モデル名 · 文脈 NN/60% · 今回 読N·出N · 入/出 NNN · 累計$x.xx」を組み立てる。
     取得できた項目だけを " · " で連結し、何も無ければ None。
     """
     parts: list[str] = []
@@ -663,6 +727,11 @@ def format_meta(data: dict) -> str | None:
             parts.append(f"文脈 {color}{pct_ctx:3.0f}{RESET}/{limit:.0f}%")
         else:
             parts.append(f"文脈 {color_for(pct_ctx)}{pct_ctx:3.0f}%{RESET}")
+
+    # 今回の返答で使ったトークン（読んだ入力側・出力）。返答の途中でも増えていく
+    turn = turn_tokens(data)
+    if turn is not None:
+        parts.append(f"今回 読{_fmt_tokens(turn[0])}·出{_fmt_tokens(turn[1])}")
 
     # セッションの効率（出力1トークンあたりに読んだ入力側トークン。小さいほど良い）
     # 数字だけだと「高いのか・何をすればいいのか」が読めないので、閾値を超えたら次の一手を添える
